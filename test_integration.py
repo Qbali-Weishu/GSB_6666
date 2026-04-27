@@ -195,7 +195,7 @@ class IntegrationTest:
         return True
     
     def _poll_detector_ready(self):
-        """Poll detector to confirm it's ready"""
+        """Poll detector to confirm it's ready - wait for log file to appear first"""
         if not self.detector_ready_pattern:
             print("  No ready pattern specified. Assuming detector is ready.")
             return True
@@ -203,6 +203,8 @@ class IntegrationTest:
         print(f"  Polling detector for ready state (pattern: {self.detector_ready_pattern})...")
         pattern = re.compile(self.detector_ready_pattern, re.IGNORECASE)
         
+        # First, wait for log file to appear
+        log_file_found = False
         for i in range(self.detector_max_polls):
             # Check if process is still running
             if self.detector_process.poll() is not None:
@@ -212,21 +214,77 @@ class IntegrationTest:
                 print(f"  STDERR: {stderr}")
                 return False
             
-            # Check log file for ready pattern
-            if self.detector_log and os.path.exists(self.detector_log):
-                try:
-                    with open(self.detector_log, 'r') as f:
-                        content = f.read()
-                        if pattern.search(content):
-                            print(f"  Detector is ready (found pattern after {i+1} polls).")
-                            return True
-                except Exception as e:
-                    pass
+            # Check if log file exists
+            if self.detector_log:
+                if os.path.exists(self.detector_log):
+                    # Check if it's a file or directory with content
+                    if os.path.isfile(self.detector_log):
+                        if os.path.getsize(self.detector_log) > 0:
+                            log_file_found = True
+                            break
+                    elif os.path.isdir(self.detector_log):
+                        # Check if directory has any files
+                        if os.listdir(self.detector_log):
+                            log_file_found = True
+                            break
+                # Also check for glob patterns
+                elif '*' in self.detector_log or '?' in self.detector_log:
+                    matching_files = glob.glob(self.detector_log)
+                    if matching_files:
+                        log_file_found = True
+                        break
             
             # Wait before next poll
             time.sleep(self.detector_poll_interval)
         
-        print(f"  Warning: Detector did not signal ready after {self.detector_max_polls} polls.")
+        if not log_file_found:
+            print(f"  Warning: Log file not found after {self.detector_max_polls} polls.")
+            print("  Continuing with test anyway...")
+            return True
+        
+        print(f"  Log file found. Now checking for ready pattern...")
+        
+        # Now check for ready pattern in log file
+        for i in range(self.detector_max_polls):
+            # Check if process is still running
+            if self.detector_process.poll() is not None:
+                stdout, stderr = self.detector_process.communicate()
+                print(f"  Detector process terminated unexpectedly.")
+                print(f"  STDOUT: {stdout}")
+                print(f"  STDERR: {stderr}")
+                return False
+            
+            # Read log content
+            log_content = ""
+            
+            # Find all log files
+            log_files = []
+            if '*' in self.detector_log or '?' in self.detector_log:
+                log_files = glob.glob(self.detector_log)
+            elif os.path.isdir(self.detector_log):
+                for root, dirs, files in os.walk(self.detector_log):
+                    for f in files:
+                        log_files.append(os.path.join(root, f))
+            elif os.path.exists(self.detector_log):
+                log_files = [self.detector_log]
+            
+            # Read all log files
+            for log_file in log_files:
+                try:
+                    with open(log_file, 'r') as f:
+                        log_content += f.read() + "\n"
+                except Exception as e:
+                    pass
+            
+            # Check for ready pattern
+            if pattern.search(log_content):
+                print(f"  Detector is ready (found pattern after {i+1} additional polls).")
+                return True
+            
+            # Wait before next poll
+            time.sleep(self.detector_poll_interval)
+        
+        print(f"  Warning: Detector did not signal ready after {self.detector_max_polls} additional polls.")
         print("  Continuing with test anyway...")
         return True
     
@@ -503,6 +561,9 @@ class IntegrationTest:
         print("Starting IDS/WAF Integration Test")
         print("=" * 60)
         
+        # Check if we have a detector command
+        has_detector = bool(self.detector_cmd)
+        
         try:
             # Step 0: Pre-test validation and setup
             print("\n[Step 0] Pre-test setup...")
@@ -512,34 +573,44 @@ class IntegrationTest:
                 print("File validation failed. Aborting test.")
                 return False
             
-            # Clear old logs
-            self._clear_old_logs()
+            # Clear old logs only if we have a detector
+            if has_detector:
+                self._clear_old_logs()
+            else:
+                print("\n[Info] No detector command specified. Skipping log clearing.")
             
-            # Step 1: Start detector
-            print("\n[Step 1] Starting detection tool...")
-            if not self.start_detector():
-                print("Failed to start detector. Aborting test.")
-                return False
+            # Step 1: Start detector (only if command is specified)
+            if has_detector:
+                print("\n[Step 1] Starting detection tool...")
+                if not self.start_detector():
+                    print("Failed to start detector. Aborting test.")
+                    return False
+            else:
+                print("\n[Step 1] No detector command specified. Skipping detector startup.")
             
             # Step 2: Run simulator
             print("\n[Step 2] Running traffic simulator...")
             simulator_success = self.run_simulator()
-            
-            # Give detector some time to process and log alerts
-            print("\nWaiting for detector to process traffic...")
-            time.sleep(5)
             
             # Step 3: Load attack timestamps
             print("\n[Step 3] Loading attack timestamps...")
             attacks = self.load_attack_timestamps()
             
             if not attacks:
-                print("No attack timestamps found. Cannot verify alerts.")
+                print("No attack timestamps found.")
                 return False
             
-            # Step 4: Check for alerts
-            print("\n[Step 4] Checking for corresponding alerts...")
-            results = self.check_alerts(attacks)
+            # Step 4: Check for alerts (only if we have a detector)
+            results = {}
+            if has_detector:
+                # Give detector some time to process and log alerts
+                print("\nWaiting for detector to process traffic...")
+                time.sleep(5)
+                
+                print("\n[Step 4] Checking for corresponding alerts...")
+                results = self.check_alerts(attacks)
+            else:
+                print("\n[Step 4] No detector command specified. Skipping alert check.")
             
             # Step 5: Generate report
             print("\n" + "=" * 60)
@@ -548,41 +619,59 @@ class IntegrationTest:
             
             total_attacks = len(attacks)
             successful_attacks = sum(1 for a in attacks if a['status'] == 'success')
-            attacks_with_alerts = sum(1 for r in results.values() 
-                                      if r.get('status') == 'checked' and r.get('alerts_found', 0) > 0)
+            failed_attacks = total_attacks - successful_attacks
             
             print(f"\nTotal attacks in playbook: {total_attacks}")
             print(f"Successfully injected attacks: {successful_attacks}")
-            print(f"Attacks detected with alerts: {attacks_with_alerts}")
             
-            if successful_attacks > 0:
-                detection_rate = (attacks_with_alerts / successful_attacks) * 100
-                print(f"Detection rate: {detection_rate:.1f}%")
-            else:
-                print("Detection rate: N/A (no successful attacks)")
+            if failed_attacks > 0:
+                print(f"Failed attacks: {failed_attacks}")
             
-            print(f"\nAlert time window: ±{self.time_window} seconds")
-            print(f"Number of alert patterns: {len(self.alert_patterns)}")
-            
-            print("\nDetailed Results:")
-            for attack_id, result in results.items():
-                if result['status'] == 'checked':
-                    status = "✓ DETECTED" if result['alerts_found'] > 0 else "✗ NOT DETECTED"
-                    print(f"  {attack_id} ({result['attack_name']}): {status} ({result['alerts_found']} alerts)")
-                    
-                    # Show sample alerts if found
-                    if result['alerts_found'] > 0 and result.get('relevant_alerts'):
-                        for i, alert in enumerate(result['relevant_alerts'][:3]):
-                            print(f"    Sample alert {i+1}: {alert[:100]}...")
+            if has_detector:
+                attacks_with_alerts = sum(1 for r in results.values() 
+                                          if r.get('status') == 'checked' and r.get('alerts_found', 0) > 0)
+                
+                print(f"Attacks detected with alerts: {attacks_with_alerts}")
+                
+                if successful_attacks > 0:
+                    detection_rate = (attacks_with_alerts / successful_attacks) * 100
+                    print(f"Detection rate: {detection_rate:.1f}%")
                 else:
-                    print(f"  {attack_id}: {result['status']} - {result.get('reason', 'Unknown')}")
-            
-            # Return True if all successful attacks were detected
-            return (successful_attacks > 0 and attacks_with_alerts == successful_attacks)
+                    print("Detection rate: N/A (no successful attacks)")
+                
+                print(f"\nAlert time window: ±{self.time_window} seconds")
+                print(f"Number of alert patterns: {len(self.alert_patterns)}")
+                
+                print("\nDetailed Results:")
+                for attack_id, result in results.items():
+                    if result['status'] == 'checked':
+                        status = "✓ DETECTED" if result['alerts_found'] > 0 else "✗ NOT DETECTED"
+                        print(f"  {attack_id} ({result['attack_name']}): {status} ({result['alerts_found']} alerts)")
+                        
+                        # Show sample alerts if found
+                        if result['alerts_found'] > 0 and result.get('relevant_alerts'):
+                            for i, alert in enumerate(result['relevant_alerts'][:3]):
+                                print(f"    Sample alert {i+1}: {alert[:100]}...")
+                    else:
+                        print(f"  {attack_id}: {result['status']} - {result.get('reason', 'Unknown')}")
+                
+                # Return True if all successful attacks were detected
+                return (successful_attacks > 0 and attacks_with_alerts == successful_attacks)
+            else:
+                # No detector - just report on attack injection success
+                print("\n[Info] No detector configured. Alert verification skipped.")
+                print("\nDetailed Results:")
+                for attack in attacks:
+                    status = "✓ SUCCESS" if attack['status'] == 'success' else "✗ FAILED"
+                    print(f"  {attack['attack_id']} ({attack['attack_name']}): {status} ({attack['packet_count']} packets)")
+                
+                # Return True if all attacks were injected successfully
+                return successful_attacks == total_attacks
                 
         finally:
-            # Always stop the detector
-            self.stop_detector()
+            # Always stop the detector if it was started
+            if has_detector:
+                self.stop_detector()
 
 def load_config(config_file):
     """Load configuration from YAML file"""

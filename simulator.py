@@ -5,6 +5,8 @@ import os
 import time
 import signal
 import hashlib
+import threading
+import heapq
 from datetime import datetime
 from scapy.all import rdpcap, sendp, Ether, IP, TCP, UDP, ICMP
 
@@ -24,32 +26,49 @@ class TrafficSimulator:
         self.running = True
         self._setup_signal_handlers()
         
-        # TCP connection tracking
+        # TCP connection tracking (for client-side only)
         self.tcp_connections = {}
         
-        # Load and validate files
-        print(f"Validating pcap file: {pcap_file}...")
-        if not self._validate_file(pcap_file, file_type='pcap'):
-            print(f"Error: Pcap file validation failed: {pcap_file}")
-            sys.exit(1)
+        # Attack injection scheduling
+        self.attack_scheduler = None
+        self.attack_injector_thread = None
         
+        # Load and validate files
+        self.background_packets = []
+        self.packet_timestamps = []
+        self.has_background_traffic = False
+        
+        # Check if pcap is provided and valid
+        if pcap_file and pcap_file.lower() not in ['none', 'null', '']:
+            if os.path.exists(pcap_file) and os.path.isfile(pcap_file):
+                print(f"Validating pcap file: {pcap_file}...")
+                if self._validate_file(pcap_file, file_type='pcap'):
+                    print(f"Loading background traffic from {pcap_file}...")
+                    self.background_packets = self._load_pcap(pcap_file)
+                    self.has_background_traffic = True
+                    print(f"Loaded {len(self.background_packets)} background packets")
+                else:
+                    print(f"Warning: Pcap file validation failed, will run without background traffic")
+            else:
+                print(f"Warning: Pcap file not found: {pcap_file}, will run without background traffic")
+        else:
+            print("No background traffic specified, will only send attack traffic")
+        
+        # Load attack playbook (required)
         print(f"Validating attack playbook: {attack_playbook}...")
         if not self._validate_file(attack_playbook, file_type='yaml'):
             print(f"Error: Attack playbook validation failed: {attack_playbook}")
             sys.exit(1)
         
-        # Load background traffic
-        print(f"Loading background traffic from {pcap_file}...")
-        self.background_packets = self._load_pcap(pcap_file)
-        print(f"Loaded {len(self.background_packets)} background packets")
-        
-        # Load attack playbook
         print(f"Loading attack playbook from {attack_playbook}...")
         self.attacks = self._load_attack_playbook(attack_playbook)
         print(f"Loaded {len(self.attacks)} attack scenarios")
         
         # Initialize timestamp log
         self._init_timestamp_log()
+        
+        # Prepare attack scheduler
+        self._prepare_attack_scheduler()
     
     def _setup_signal_handlers(self):
         """Setup signal handlers for graceful shutdown"""
@@ -82,6 +101,7 @@ class TrafficSimulator:
                     chunk = f.read(8192)
                 checksum = file_hash.hexdigest()
                 print(f"File checksum (MD5): {checksum}")
+                print(f"File size: {os.path.getsize(file_path)} bytes")
         except Exception as e:
             print(f"Warning: Could not compute file checksum: {e}")
         
@@ -129,7 +149,7 @@ class TrafficSimulator:
             return packets
         except Exception as e:
             print(f"Error loading pcap file: {e}")
-            sys.exit(1)
+            return []
     
     def _load_attack_playbook(self, playbook_file):
         """Load attack playbook from YAML or JSON file"""
@@ -182,12 +202,21 @@ class TrafficSimulator:
         except Exception:
             return ""
     
-    def _build_tcp_handshake(self, src_ip, dst_ip, src_port, dst_port, ttl=64):
-        """Build TCP 3-way handshake packets"""
-        # Generate initial sequence numbers
+    def _prepare_attack_scheduler(self):
+        """Prepare the attack scheduler using a priority queue"""
+        # Use a heap to schedule attacks by injection time
+        self.attack_heap = []
+        for attack in self.attacks:
+            injection_time = attack.get('injection_time', 0)
+            # Push (injection_time, attack) tuple into heap
+            heapq.heappush(self.attack_heap, (injection_time, attack))
+        
+        print(f"Scheduled {len(self.attacks)} attacks for injection")
+    
+    def _build_tcp_syn_packet(self, src_ip, dst_ip, src_port, dst_port, ttl=64):
+        """Build TCP SYN packet (client -> server)"""
         import random
         isn_client = random.randint(0, 2**32 - 1)
-        isn_server = random.randint(0, 2**32 - 1)
         
         # SYN packet (client -> server)
         syn = IP(src=src_ip, dst=dst_ip, ttl=ttl)/TCP(
@@ -198,54 +227,53 @@ class TrafficSimulator:
             window=65535
         )
         
-        # SYN-ACK packet (server -> client)
-        syn_ack = IP(src=dst_ip, dst=src_ip, ttl=ttl)/TCP(
-            sport=dst_port, 
-            dport=src_port, 
-            flags='SA', 
-            seq=isn_server,
-            ack=isn_client + 1,
-            window=65535
-        )
+        # Store connection state (we only track client-side)
+        conn_key = (src_ip, src_port, dst_ip, dst_port)
+        self.tcp_connections[conn_key] = {
+            'client_seq': isn_client,
+            'client_window': 65535
+        }
+        
+        return syn
+    
+    def _build_tcp_ack_packet(self, src_ip, dst_ip, src_port, dst_port, ttl=64, ack_num=0):
+        """Build TCP ACK packet (client -> server)"""
+        conn_key = (src_ip, src_port, dst_ip, dst_port)
+        
+        if conn_key not in self.tcp_connections:
+            import random
+            self.tcp_connections[conn_key] = {
+                'client_seq': random.randint(0, 2**32 - 1),
+                'client_window': 65535
+            }
+        
+        conn = self.tcp_connections[conn_key]
         
         # ACK packet (client -> server)
         ack = IP(src=src_ip, dst=dst_ip, ttl=ttl)/TCP(
             sport=src_port, 
             dport=dst_port, 
             flags='A', 
-            seq=isn_client + 1,
-            ack=isn_server + 1,
-            window=65535
+            seq=conn['client_seq'],
+            ack=ack_num,
+            window=conn['client_window']
         )
         
-        # Store connection state
-        conn_key = (src_ip, src_port, dst_ip, dst_port)
-        self.tcp_connections[conn_key] = {
-            'client_seq': isn_client + 1,
-            'server_seq': isn_server + 1,
-            'client_window': 65535,
-            'server_window': 65535
-        }
-        
-        return [syn, syn_ack, ack]
+        return ack
     
-    def _build_tcp_data_packet(self, src_ip, dst_ip, src_port, dst_port, payload, ttl=64, flags='PA'):
-        """Build TCP data packet with proper sequence numbers"""
+    def _build_tcp_data_packet(self, src_ip, dst_ip, src_port, dst_port, payload, ttl=64, flags='PA', ack_num=0):
+        """Build TCP data packet with proper sequence numbers (client -> server)"""
         conn_key = (src_ip, src_port, dst_ip, dst_port)
         
         if conn_key not in self.tcp_connections:
-            # No existing connection, create one with default seq
             import random
             self.tcp_connections[conn_key] = {
                 'client_seq': random.randint(0, 2**32 - 1),
-                'server_seq': random.randint(0, 2**32 - 1),
-                'client_window': 65535,
-                'server_window': 65535
+                'client_window': 65535
             }
         
         conn = self.tcp_connections[conn_key]
         seq = conn['client_seq']
-        ack = conn['server_seq']
         
         # Build packet
         ip = IP(src=src_ip, dst=dst_ip, ttl=ttl)
@@ -254,7 +282,7 @@ class TrafficSimulator:
             dport=dst_port, 
             flags=flags, 
             seq=seq,
-            ack=ack,
+            ack=ack_num,
             window=conn['client_window']
         )
         
@@ -262,16 +290,22 @@ class TrafficSimulator:
         
         # Update sequence number
         payload_len = len(payload) if payload else 0
-        conn['client_seq'] = (seq + payload_len) & 0xFFFFFFFF
+        # If PSH flag is set, or it's a data packet, increment seq
+        if 'P' in flags or payload:
+            conn['client_seq'] = (seq + max(payload_len, 1)) & 0xFFFFFFFF
         
         return packet
     
-    def _build_tcp_fin_handshake(self, src_ip, dst_ip, src_port, dst_port, ttl=64):
-        """Build TCP FIN handshake for graceful connection close"""
+    def _build_tcp_fin_packet(self, src_ip, dst_ip, src_port, dst_port, ttl=64, ack_num=0):
+        """Build TCP FIN packet for graceful connection close (client -> server)"""
         conn_key = (src_ip, src_port, dst_ip, dst_port)
         
         if conn_key not in self.tcp_connections:
-            return []
+            import random
+            self.tcp_connections[conn_key] = {
+                'client_seq': random.randint(0, 2**32 - 1),
+                'client_window': 65535
+            }
         
         conn = self.tcp_connections[conn_key]
         
@@ -281,37 +315,21 @@ class TrafficSimulator:
             dport=dst_port, 
             flags='FA', 
             seq=conn['client_seq'],
-            ack=conn['server_seq'],
+            ack=ack_num,
             window=conn['client_window']
         )
         
-        # FIN-ACK packet (server -> client)
-        fin_ack = IP(src=dst_ip, dst=src_ip, ttl=ttl)/TCP(
-            sport=dst_port, 
-            dport=src_port, 
-            flags='FA', 
-            seq=conn['server_seq'],
-            ack=conn['client_seq'] + 1,
-            window=conn['server_window']
-        )
+        # Increment sequence for FIN
+        conn['client_seq'] = (conn['client_seq'] + 1) & 0xFFFFFFFF
         
-        # Final ACK (client -> server)
-        final_ack = IP(src=src_ip, dst=dst_ip, ttl=ttl)/TCP(
-            sport=src_port, 
-            dport=dst_port, 
-            flags='A', 
-            seq=conn['client_seq'] + 1,
-            ack=conn['server_seq'] + 1,
-            window=conn['client_window']
-        )
+        # Remove connection from tracking (we don't track server responses)
+        if conn_key in self.tcp_connections:
+            del self.tcp_connections[conn_key]
         
-        # Remove connection from tracking
-        del self.tcp_connections[conn_key]
-        
-        return [fin, fin_ack, final_ack]
+        return fin
     
-    def _build_attack_packet(self, attack_config, perform_handshake=True):
-        """Build attack packet with proper TCP handshake, sequence numbers, and checksums"""
+    def _build_attack_packet(self, attack_config):
+        """Build attack packets (client-side only, no server response forgery)"""
         src_ip = attack_config.get('src_ip', '192.168.1.100')
         dst_ip = attack_config.get('dst_ip', '192.168.1.1')
         src_port = attack_config.get('src_port', 54321)
@@ -324,26 +342,37 @@ class TrafficSimulator:
         packets = []
         
         if protocol == 'TCP':
-            # Check if we need to perform TCP handshake
-            if perform_handshake and self.enable_tcp_handshake:
-                # Build 3-way handshake
-                handshake_packets = self._build_tcp_handshake(
+            # Only send client-side packets
+            # We don't forge server responses (SYN-ACK, etc.)
+            # Let the real target server respond
+            
+            if self.enable_tcp_handshake:
+                # Send SYN (client -> server)
+                syn_pkt = self._build_tcp_syn_packet(
                     src_ip, dst_ip, src_port, dst_port, ttl
                 )
-                packets.extend(handshake_packets)
+                packets.append(syn_pkt)
+                
+                # Note: In reality, we would wait for SYN-ACK from server
+                # But since we're just injecting packets, we proceed
+                # The ACK would be sent after receiving SYN-ACK, but we can't know the ack_num
+                # For testing purposes, we'll just send the data packet with PSH+ACK
+                # (assuming the handshake completed)
             
             # Build data packet
+            # We use ack_num=0 since we don't know the server's sequence number
+            # In a real connection, this would be the server's ISN + 1
             data_pkt = self._build_tcp_data_packet(
-                src_ip, dst_ip, src_port, dst_port, payload, ttl, tcp_flags
+                src_ip, dst_ip, src_port, dst_port, payload, ttl, tcp_flags, ack_num=0
             )
             packets.append(data_pkt)
             
-            # Optionally add FIN handshake
-            if attack_config.get('close_connection', True) and perform_handshake and self.enable_tcp_handshake:
-                fin_packets = self._build_tcp_fin_handshake(
-                    src_ip, dst_ip, src_port, dst_port, ttl
+            # Optionally add FIN
+            if attack_config.get('close_connection', True) and self.enable_tcp_handshake:
+                fin_pkt = self._build_tcp_fin_packet(
+                    src_ip, dst_ip, src_port, dst_port, ttl, ack_num=0
                 )
-                packets.extend(fin_packets)
+                packets.append(fin_pkt)
             
         elif protocol == 'UDP':
             # UDP is connectionless, no handshake needed
@@ -361,11 +390,10 @@ class TrafficSimulator:
             packet = ip/icmp/payload.encode() if payload else ip/icmp
             packets.append(packet)
         
-        # Calculate checksums for all packets (Scapy does this automatically when building)
-        # But we can explicitly recompute them to be sure
+        # Calculate checksums for all packets
         for i, pkt in enumerate(packets):
-            # Scapy automatically computes checksums when the packet is built
-            # But we can force recomputation if needed
+            # Scapy automatically computes checksums when building
+            # But we can explicitly delete and rebuild to ensure
             if 'IP' in pkt:
                 del pkt[IP].chksum
             if 'TCP' in pkt:
@@ -378,11 +406,10 @@ class TrafficSimulator:
         return packets
     
     def _inject_attack(self, attack):
-        """Inject a single attack with proper TCP handling"""
+        """Inject a single attack (thread-safe)"""
         attack_id = attack.get('id', 'unknown')
         attack_name = attack.get('name', 'unknown')
         packets = attack.get('packets', [])
-        perform_handshake = attack.get('perform_tcp_handshake', True)
         
         print(f"Injecting attack: {attack_id} - {attack_name}")
         
@@ -392,7 +419,7 @@ class TrafficSimulator:
         
         try:
             for pkt_config in packets:
-                built_packets = self._build_attack_packet(pkt_config, perform_handshake)
+                built_packets = self._build_attack_packet(pkt_config)
                 
                 for pkt in built_packets:
                     # Wrap in Ethernet layer if not present
@@ -424,55 +451,83 @@ class TrafficSimulator:
             self._log_timestamp(attack_id, attack_name, packet_count, 'failed', combined_checksum)
             print(f"Error injecting attack {attack_id}: {e}")
     
-    def run(self):
-        """Main run method - send background traffic and inject attacks"""
-        if not self.background_packets and not self.attacks:
-            print("No packets to send. Exiting.")
+    def _attack_injector_loop(self):
+        """Attack injector thread loop - high precision timing"""
+        start_time = time.time()
+        
+        while self.running:
+            current_time = time.time() - start_time
+            
+            # Check if there are attacks to inject
+            while self.attack_heap:
+                # Peek at the next attack
+                next_injection_time, next_attack = self.attack_heap[0]
+                
+                if next_injection_time <= current_time:
+                    # Time to inject this attack
+                    heapq.heappop(self.attack_heap)
+                    self._inject_attack(next_attack)
+                else:
+                    # Not time yet, wait a bit
+                    time_to_wait = next_injection_time - current_time
+                    # Use short sleep for high precision
+                    if time_to_wait > 0.01:
+                        time.sleep(min(time_to_wait * 0.5, 0.01))
+                    else:
+                        # Busy wait for very short intervals for better precision
+                        while time.time() - start_time < next_injection_time:
+                            pass
+                    break
+            
+            # Check if all attacks are injected
+            if not self.attack_heap:
+                print("All attacks injected. Attack injector thread exiting.")
+                break
+            
+            # Small sleep to prevent CPU hogging
+            time.sleep(0.001)
+    
+    def start_attack_injector(self):
+        """Start the attack injector thread"""
+        if self.attack_injector_thread and self.attack_injector_thread.is_alive():
+            print("Attack injector thread already running.")
             return
         
+        print("Starting attack injector thread...")
+        self.attack_injector_thread = threading.Thread(target=self._attack_injector_loop, daemon=True)
+        self.attack_injector_thread.start()
+    
+    def run(self):
+        """Main run method"""
         print(f"Starting traffic simulation on interface {self.interface}")
+        print(f"TCP handshake enabled: {self.enable_tcp_handshake}")
         
-        if self.use_original_timing and self.packet_timestamps:
-            print("Playback mode: Using original pcap timing")
+        if self.has_background_traffic:
+            if self.use_original_timing and self.packet_timestamps:
+                print("Playback mode: Using original pcap timing")
+            else:
+                print(f"Playback mode: Fixed rate ({self.rate} packets/second)")
         else:
-            print(f"Playback mode: Fixed rate ({self.rate} packets/second)")
+            print("Playback mode: Attack-only mode (no background traffic)")
         
-        # Track attack injection times
-        attack_injection_times = {}
-        for attack in self.attacks:
-            injection_time = attack.get('injection_time', 0)  # seconds from start
-            attack_injection_times[injection_time] = attack
+        # Start attack injector thread
+        self.start_attack_injector()
         
         start_time = time.time()
         packet_index = 0
-        attack_index = 0
-        
-        # Sort injection times
-        sorted_injection_times = sorted(attack_injection_times.keys())
-        
-        # For original timing mode
-        last_packet_time = 0
         
         # Set up timeout
         start_time_timeout = time.time()
         
         try:
             while self.running:
-                current_time = time.time() - start_time
-                
                 # Check for timeout
                 if self.timeout and (time.time() - start_time_timeout) > self.timeout:
                     print(f"\nTimeout reached ({self.timeout} seconds). Stopping simulation...")
                     break
                 
-                # Check if we need to inject any attacks at this time
-                while (attack_index < len(sorted_injection_times) and 
-                       sorted_injection_times[attack_index] <= current_time):
-                    self._inject_attack(attack_injection_times[sorted_injection_times[attack_index]])
-                    attack_index += 1
-                
                 # Send background packet if available
-                if self.background_packets and packet_index < len(self.background_packets):
+                if self.has_background_traffic and packet_index < len(self.background_packets):
                     pkt = self.background_packets[packet_index]
                     
                     # Calculate delay based on timing mode
@@ -498,26 +553,36 @@ class TrafficSimulator:
                     packet_index += 1
                     
                 else:
-                    # No more background packets, just wait a bit
+                    # No more background packets, or attack-only mode
+                    # Just wait for attack injector to finish
+                    if not self.attack_heap:
+                        print("All packets sent and attacks injected. Exiting.")
+                        break
+                    
+                    # Wait a bit before checking again
                     time.sleep(0.1)
                 
-                # Check if we're done
-                if (packet_index >= len(self.background_packets) and 
-                    attack_index >= len(sorted_injection_times)):
-                    print("All packets sent and attacks injected. Exiting.")
-                    break
+                # Check if we're done with background traffic
+                if self.has_background_traffic and packet_index >= len(self.background_packets):
+                    print("All background packets sent. Waiting for remaining attacks...")
+                    # Continue loop to wait for attacks
+                    self.has_background_traffic = False
                 
         except KeyboardInterrupt:
             print("\nSimulation interrupted by user.")
         finally:
+            # Wait for attack injector to finish (if still running)
+            if self.attack_injector_thread and self.attack_injector_thread.is_alive():
+                print("Waiting for attack injector to finish...")
+                self.attack_injector_thread.join(timeout=2)
+            
             print(f"\n=== Simulation Summary ===")
             print(f"Sent {packet_index} background packets")
-            print(f"Injected {attack_index} attacks")
-            print(f"Active TCP connections: {len(self.tcp_connections)}")
+            print(f"Active TCP connections tracked: {len(self.tcp_connections)}")
 
 def main():
     parser = argparse.ArgumentParser(description='Traffic Simulator for IDS/WAF Testing')
-    parser.add_argument('--pcap', required=True, help='Background traffic pcap file')
+    parser.add_argument('--pcap', default='', help='Background traffic pcap file (optional, use "none" to skip)')
     parser.add_argument('--playbook', required=True, help='Attack playbook YAML file')
     parser.add_argument('--interface', required=True, help='Network interface to send traffic')
     parser.add_argument('--rate', type=float, default=100.0, help='Packets per second (default: 100)')
@@ -527,17 +592,18 @@ def main():
     parser.add_argument('--timeout', type=int, default=None, 
                         help='Timeout in seconds for the simulation')
     parser.add_argument('--no-tcp-handshake', action='store_true', 
-                        help='Disable automatic TCP 3-way handshake for attack packets')
+                        help='Disable automatic TCP handshake for attack packets')
     
     args = parser.parse_args()
     
     # Validate inputs
-    if not os.path.exists(args.pcap):
-        print(f"Error: Pcap file not found: {args.pcap}")
-        sys.exit(1)
+    # pcap is now optional
+    # if args.pcap and args.pcap.lower() not in ['none', 'null', '']:
+    #     if not os.path.exists(args.pcap):
+    #         print(f"Warning: Pcap file not found: {args.pcap}, will run without background traffic")
     
     if not os.path.exists(args.playbook):
-        print(f"Error: Attack playbook file not found: {args.playbook}")
+        print(f"Error: Attack playbook not found: {args.playbook}")
         sys.exit(1)
     
     # Create simulator and run
