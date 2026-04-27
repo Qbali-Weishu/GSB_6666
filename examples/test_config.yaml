@@ -1,5 +1,6 @@
 simulator:
   # Background traffic pcap file path
+  # Set to empty string or omit to only send attack traffic
   pcap: "background_traffic.pcap"
   
   # Attack playbook YAML file path
@@ -8,11 +9,22 @@ simulator:
   # Network interface to send traffic (e.g., eth0, en0, lo0)
   interface: "eth0"
   
-  # Packets per second playback rate
+  # Packets per second playback rate (used when use_original_timing is false)
   rate: 100.0
   
   # Timestamp log file for attack injections
   log: "attack_timestamps.csv"
+  
+  # Use original timing from pcap file instead of fixed rate
+  # When true, the 'rate' parameter is ignored
+  use_original_timing: false
+  
+  # Timeout in seconds for the simulation (null for no timeout)
+  timeout: 120
+  
+  # Disable automatic TCP 3-way handshake for attack packets
+  # Set to true to send raw TCP packets without handshake
+  no_tcp_handshake: false
 
 detector:
   # Command to start the IDS/WAF detection tool
@@ -24,9 +36,63 @@ detector:
   command: ""
   
   # Log file path where the detector writes alerts
+  # Supports glob patterns like "/var/log/suricata/*.json"
+  # Can also be a directory path
   # Example for Suricata: "/var/log/suricata/eve.json"
   # Example for Snort: "/var/log/snort/alert"
   log_file: "/var/log/suricata/eve.json"
   
-  # Time in seconds to wait for detector to initialize
+  # Log directory (alternative to log_file, will read all files in directory)
+  log_dir: ""
+  
+  # Time in seconds to wait for detector to initialize before polling
   startup_time: 5
+  
+  # Pattern to look for in log file to confirm detector is ready
+  # Leave empty to skip polling and assume ready after startup_time
+  # Example for Suricata: "engine started" or "Running in"
+  # Example for Snort: "Commencing packet processing"
+  ready_pattern: ""
+  
+  # Polling interval in seconds when checking for ready pattern
+  poll_interval: 1
+  
+  # Maximum number of polls before giving up and continuing
+  max_polls: 30
+
+alert_matching:
+  # Time window in seconds before and after attack timestamp to look for alerts
+  time_window: 10
+  
+  # Regex pattern to extract timestamps from log entries
+  # Default matches ISO format like "2024-01-15T10:30:45" or "2024-01-15 10:30:45"
+  timestamp_pattern: '(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2})?)'
+  
+  # Custom alert matching patterns
+  # These patterns are used to match alerts in the detector log
+  # Patterns are case-insensitive
+  # Default patterns are used if not specified here
+  patterns:
+    # SQL Injection patterns
+    sql_injection: '(sql.*injection|union.*select|drop.*table|insert.*into|delete.*from|or.*1=1|--.*$|/\*.*\*/)'
+    
+    # XSS patterns
+    xss: '(xss|cross.*site.*scripting|<script.*>|javascript:|onerror=|onload=|onclick=|alert\(.*\)|document\.cookie)'
+    
+    # Port Scan patterns
+    port_scan: '(port.*scan|nmap|syn.*scan|stealth.*scan|fin.*scan|xmas.*scan|null.*scan|udp.*scan)'
+    
+    # Brute Force patterns
+    brute_force: '(brute.*force|failed.*login.*attempt|authentication.*failure|invalid.*credentials|too.*many.*attempts|account.*locked)'
+    
+    # Command Injection patterns
+    command_injection: '(command.*injection|;.*ls|;.*cat|;.*rm|;.*cp|;.*mv|\|\|.*|\$\(.*\)|\`.*\`|\$\{.*\}|curl.*\|bash|wget.*\|bash)'
+    
+    # Directory Traversal patterns
+    directory_traversal: '(directory.*traversal|\.\./|\.\.\\|%2e%2e%2f|%2e%2e%5c)'
+    
+    # File Inclusion patterns
+    file_inclusion: '(file.*inclusion|include.*\.\./|require.*\.\./|php://input|php://filter|data://)'
+    
+    # Default catch-all pattern
+    default: '(alert|attack|malicious|suspicious|threat|blocked|detected|signature.*hit|rule.*triggered)'
