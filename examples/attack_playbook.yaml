@@ -1,0 +1,99 @@
+- id: "attack_001"
+  name: "SQL Injection Test"
+  description: "Test SQL injection detection with UNION SELECT payload"
+  injection_time: 5  # seconds from start
+  packets:
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54321
+      dst_port: 80
+      protocol: "TCP"
+      payload: "GET /search?q=test' UNION SELECT 1,2,3-- HTTP/1.1\r\nHost: example.com\r\n\r\n"
+      delay: 0.1
+
+- id: "attack_002"
+  name: "XSS Test"
+  description: "Test XSS detection with script tag payload"
+  injection_time: 10  # seconds from start
+  packets:
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54322
+      dst_port: 80
+      protocol: "TCP"
+      payload: "GET /comment?text=<script>alert('XSS')</script> HTTP/1.1\r\nHost: example.com\r\n\r\n"
+      delay: 0.1
+
+- id: "attack_003"
+  name: "Port Scan Test"
+  description: "Test port scan detection with SYN packets to multiple ports"
+  injection_time: 15  # seconds from start
+  packets:
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54323
+      dst_port: 22
+      protocol: "TCP"
+      payload: ""
+      delay: 0.05
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54324
+      dst_port: 80
+      protocol: "TCP"
+      payload: ""
+      delay: 0.05
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54325
+      dst_port: 443
+      protocol: "TCP"
+      payload: ""
+      delay: 0.05
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54326
+      dst_port: 3306
+      protocol: "TCP"
+      payload: ""
+      delay: 0.05
+
+- id: "attack_004"
+  name: "Brute Force Test"
+  description: "Test brute force detection with multiple failed login attempts"
+  injection_time: 20  # seconds from start
+  packets:
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54327
+      dst_port: 22
+      protocol: "TCP"
+      payload: "SSH-2.0-OpenSSH_8.9\r\n"
+      delay: 0.5
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54328
+      dst_port: 22
+      protocol: "TCP"
+      payload: "SSH-2.0-OpenSSH_8.9\r\n"
+      delay: 0.5
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54329
+      dst_port: 22
+      protocol: "TCP"
+      payload: "SSH-2.0-OpenSSH_8.9\r\n"
+      delay: 0.5
+
+- id: "attack_005"
+  name: "Command Injection Test"
+  description: "Test command injection detection with shell commands"
+  injection_time: 25  # seconds from start
+  packets:
+    - src_ip: "192.168.1.100"
+      dst_ip: "192.168.1.1"
+      src_port: 54330
+      dst_port: 80
+      protocol: "TCP"
+      payload: "GET /ping?host=127.0.0.1; ls -la HTTP/1.1\r\nHost: example.com\r\n\r\n"
+      delay: 0.1
