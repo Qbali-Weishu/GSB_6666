@@ -1,0 +1,32 @@
+simulator:
+  # Background traffic pcap file path
+  pcap: "background_traffic.pcap"
+  
+  # Attack playbook YAML file path
+  playbook: "attack_playbook.yaml"
+  
+  # Network interface to send traffic (e.g., eth0, en0, lo0)
+  interface: "eth0"
+  
+  # Packets per second playback rate
+  rate: 100.0
+  
+  # Timestamp log file for attack injections
+  log: "attack_timestamps.csv"
+
+detector:
+  # Command to start the IDS/WAF detection tool
+  # Leave empty if you want to start the detector manually
+  # Example for Suricata:
+  # command: "suricata -c /etc/suricata/suricata.yaml -i eth0 -l /var/log/suricata"
+  # Example for Snort:
+  # command: "snort -c /etc/snort/snort.conf -i eth0 -l /var/log/snort"
+  command: ""
+  
+  # Log file path where the detector writes alerts
+  # Example for Suricata: "/var/log/suricata/eve.json"
+  # Example for Snort: "/var/log/snort/alert"
+  log_file: "/var/log/suricata/eve.json"
+  
+  # Time in seconds to wait for detector to initialize
+  startup_time: 5
